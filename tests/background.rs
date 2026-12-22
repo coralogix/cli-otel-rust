@@ -45,6 +45,14 @@ async fn background_payload_contains_only_filtered_telemetry() {
         .await
         .unwrap();
     let payload = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+    assert_eq!(
+        payload.resource_spans[0].scope_spans[0]
+            .scope
+            .as_ref()
+            .unwrap()
+            .version,
+        cli_otel::VERSION
+    );
     assert!(!format!("{payload:?}").contains("private-sentinel"));
     assert!(!format!("{payload:?}").contains("private-key-sentinel"));
     assert_eq!(
@@ -61,6 +69,91 @@ async fn background_rejects_nontransferable_consent_callbacks() {
         .prepare_background(Outcome::completed(0))
         .await
         .is_none());
+}
+
+#[cfg(all(feature = "coralogix", feature = "command-failure-logs"))]
+#[tokio::test]
+async fn background_exports_coralogix_headers_on_spans_and_failure_logs() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let end = loop {
+                let mut chunk = [0; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length: ")
+                        .and_then(|v| v.parse().ok())
+                })
+                .unwrap();
+            while data.len() < end + length {
+                let mut chunk = [0; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&chunk[..n]);
+            }
+            requests.push(headers);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        requests
+    });
+    let config = Config::from_env("test-cli")
+        .with_endpoint(Endpoint::new(
+            format!("http://{address}/v1/traces").parse().unwrap(),
+        ))
+        .with_telemetry_enabled(true)
+        .with_command_failure_logs(true)
+        .with_coralogix_application("example", "usage");
+    let payload = CommandSession::start(config.clone())
+        .prepare_background(Outcome::completed(1))
+        .await
+        .unwrap();
+    cli_otel::export_background(config, &payload).await;
+    let requests = tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(requests.iter().any(|h| h.starts_with("post /v1/traces ")));
+    assert!(requests.iter().any(|h| h.starts_with("post /v1/logs ")));
+    for headers in requests {
+        for (name, value) in [
+            ("cx-integration-agent", "cx-cli-otel-rust".to_owned()),
+            (
+                "cx-integration-agent-version",
+                format!("v{}", cli_otel::VERSION),
+            ),
+            ("cx-source-integration-type", "cx-cli".to_owned()),
+            ("cx-application-name", "example".to_owned()),
+            ("cx-subsystem-name", "usage".to_owned()),
+        ] {
+            assert!(
+                headers
+                    .lines()
+                    .any(|line| line == format!("{name}: {value}")),
+                "missing {name} in {headers}"
+            );
+        }
+        assert!(!headers.contains("authorization:"));
+    }
 }
 
 #[tokio::test]

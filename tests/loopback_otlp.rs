@@ -267,6 +267,8 @@ async fn exports_correlated_failure_logs_with_and_without_gzip() {
             .with_allowlist(Arc::new(move |_, key, _| {
                 !matches!(compression, TransportCompression::Gzip) || key != "process.command_args"
             }));
+        #[cfg(feature = "coralogix")]
+        let config = config.with_coralogix_application("example", "usage");
         let result = cli_otel::run_with_classifier(
             Command::new("test-cli"),
             config,
@@ -296,6 +298,30 @@ async fn exports_correlated_failure_logs_with_and_without_gzip() {
             .await
             .expect("both requests")
             .expect("server");
+        for (headers, _) in &requests {
+            let headers = headers.to_ascii_lowercase();
+            assert!(!headers.contains("authorization:"));
+            #[cfg(feature = "coralogix")]
+            for (name, value) in [
+                ("cx-integration-agent", "cx-cli-otel-rust".to_owned()),
+                (
+                    "cx-integration-agent-version",
+                    format!("v{}", cli_otel::VERSION),
+                ),
+                ("cx-source-integration-type", "cx-cli".to_owned()),
+                ("cx-application-name", "example".to_owned()),
+                ("cx-subsystem-name", "usage".to_owned()),
+            ] {
+                assert!(
+                    headers
+                        .lines()
+                        .any(|line| line == format!("{name}: {value}")),
+                    "missing {name} in {headers}"
+                );
+            }
+            #[cfg(not(feature = "coralogix"))]
+            assert!(!headers.contains("cx-integration-agent:"));
+        }
         let (headers, body) = requests
             .iter()
             .find(|(headers, _)| headers.starts_with("POST /v1/logs "))

@@ -117,6 +117,15 @@ them. With the
 `reqwest-middleware` feature, HTTP client spans record the request host and explicit port
 by default.
 
+The `cli_otel::VERSION` constant exposes the library's package version for integrations
+that need to identify the exporter. It is separate from the calling CLI's service version.
+
+With the `coralogix` feature, `with_coralogix_application` also adds the ingress
+headers `cx-integration-agent: cx-cli-otel-rust`, `cx-integration-agent-version`
+(the library version prefixed with `v`), and `cx-source-integration-type: cx-cli`.
+These headers accompany both spans and failure logs. Call `with_endpoint_headers`
+before this helper, since it replaces the configured header map.
+
 ## Consent
 
 - `Config::from_env` reads `DO_NOT_TRACK` and `<CLI>_TELEMETRY`.
