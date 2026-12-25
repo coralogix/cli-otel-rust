@@ -4,7 +4,6 @@
 //! Derive a correlated OTLP failure log from an exported command span batch.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -15,8 +14,8 @@ use prost::Message;
 use reqwest::Url;
 
 use crate::{
-    sanitize_flag, sanitize_label, TransportCompression, CLI_TERMINATION_REASON, ERROR_TYPE,
-    MAX_BODY_BYTES, MAX_COMMAND_ARGS, MAX_COMMAND_DEPTH, PROCESS_COMMAND_ARGS,
+    gunzip, gzip, sanitize_flag, sanitize_label, TransportCompression, CLI_TERMINATION_REASON,
+    ERROR_TYPE, MAX_BODY_BYTES, MAX_COMMAND_ARGS, MAX_COMMAND_DEPTH, PROCESS_COMMAND_ARGS,
     PROCESS_EXECUTABLE_NAME, PROCESS_EXIT_CODE, PROCESS_PID,
 };
 
@@ -28,16 +27,8 @@ pub(crate) fn encode_failure_logs_for_transport(
     match compression {
         TransportCompression::None => encode_command_failure_logs(payload),
         TransportCompression::Gzip => {
-            let mut traces = Vec::new();
-            flate2::read::GzDecoder::new(payload)
-                .take((MAX_BODY_BYTES + 1) as u64)
-                .read_to_end(&mut traces)
-                .ok()?;
-            let logs = encode_command_failure_logs(&traces)?;
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder.write_all(&logs).ok()?;
-            let compressed = encoder.finish().ok()?;
+            let logs = encode_command_failure_logs(&gunzip(payload).ok()?)?;
+            let compressed = gzip(&logs).ok()?;
             (compressed.len() <= MAX_BODY_BYTES).then_some(compressed)
         }
     }
