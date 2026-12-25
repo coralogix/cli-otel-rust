@@ -145,7 +145,7 @@ protocol behavior. It supports OTLP/HTTP protobuf with these environment variabl
   `OTEL_EXPORTER_OTLP_ENDPOINT` (base URL; `v1/traces` is appended). No endpoint means
   telemetry is not exported.
 - `OTEL_EXPORTER_OTLP_TRACES_HEADERS` and `OTEL_EXPORTER_OTLP_HEADERS` for request
-  headers, using comma-separated `key=value` pairs.
+  headers, using comma-separated `key=value` pairs. Values may be percent-encoded.
 - `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` and `OTEL_EXPORTER_OTLP_TIMEOUT` for a timeout
   in milliseconds. The default is one second for short-lived CLI commands. An explicit
   `.with_timeout(...)` setting overrides the environment.
@@ -166,7 +166,7 @@ never to an endpoint selected from generic OTEL settings. `<CLI>_VERSION` is use
 `.with_service_version(...)`. The neutral fallback service version is `unknown`; the
 library package version is never reported as the application's version. Remote endpoints
 must use HTTPS. HTTP is accepted only for loopback hosts; credential headers are removed
-from loopback HTTP requests.
+from loopback HTTP requests, and they never use a proxy.
 
 Applications that own a dedicated destination can use
 `Config::from_cli_env("mycli", Some((url, public_ingestion_key)))` to ignore generic OTEL
