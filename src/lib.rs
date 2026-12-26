@@ -7,8 +7,8 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::future::Future;
-use std::io::IsTerminal;
-use std::net::IpAddr;
+use std::io::{IsTerminal, Read as _, Write as _};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,9 +22,11 @@ use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{
-    Sampler, SdkTracerProvider, SpanData, SpanExporter as _, SpanProcessor,
+    Sampler, SdkTracerProvider, SpanData, SpanExporter as _, SpanLimits, SpanProcessor,
 };
 use opentelemetry_sdk::Resource;
+use percent_encoding::percent_decode_str;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE,
 };
@@ -118,11 +120,20 @@ pub enum TransportCompression {
     Gzip,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Endpoint {
     pub url: Url,
     pub headers: HeaderMap,
     pub compression: TransportCompression,
+}
+
+impl Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("scheme", &self.url.scheme())
+            .field("compression", &self.compression)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Endpoint {
@@ -150,7 +161,6 @@ pub struct Config {
     endpoint: Option<Endpoint>,
     tls_settings: TlsSettings,
     tls_settings_valid: bool,
-    isolated_transport: bool,
     endpoint_headers: HeaderMap,
     endpoint_provider: Option<EndpointProvider>,
     consent_callback: Option<ConsentCallback>,
@@ -221,7 +231,6 @@ impl Config {
             endpoint,
             tls_settings,
             tls_settings_valid,
-            isolated_transport: scoped_only,
             endpoint_headers: HeaderMap::new(),
             endpoint_provider: None,
             consent_callback: None,
@@ -756,6 +765,8 @@ impl TelemetrySession {
         let provider = SdkTracerProvider::builder()
             .with_resource(resource.clone())
             .with_sampler(Sampler::AlwaysOn)
+            // Otherwise the SDK reads OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT and similar variables.
+            .with_span_limits(SpanLimits::default())
             .with_span_processor(buffer.clone())
             .build();
         let tracer = provider.tracer_with_scope(
@@ -766,9 +777,9 @@ impl TelemetrySession {
         Some(Self {
             tracer,
             provider,
+            http_spans: buffer.http_spans.clone(),
             buffer,
             resource,
-            http_spans: Arc::default(),
         })
     }
 
@@ -779,11 +790,15 @@ impl TelemetrySession {
 }
 
 #[derive(Clone, Default)]
-struct SpanBuffer(Arc<Mutex<VecDeque<SpanData>>>);
+struct SpanBuffer {
+    spans: Arc<Mutex<VecDeque<SpanData>>>,
+    /// The IDs of spans from `HttpMiddleware` that are open or in the buffer.
+    http_spans: Arc<Mutex<HashSet<SpanId>>>,
+}
 
 impl SpanBuffer {
     fn drain(&self) -> Vec<SpanData> {
-        self.0
+        self.spans
             .lock()
             .map_or_else(|_| Vec::new(), |mut spans| spans.drain(..).collect())
     }
@@ -799,10 +814,12 @@ impl SpanProcessor for SpanBuffer {
     fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &Context) {}
 
     fn on_end(&self, span: SpanData) {
-        if let Ok(mut spans) = self.0.lock() {
+        if let Ok(mut spans) = self.spans.lock() {
             spans.push_back(span);
             while spans.len() > MAX_SPANS {
-                spans.pop_front();
+                if let (Some(dropped), Ok(mut ids)) = (spans.pop_front(), self.http_spans.lock()) {
+                    ids.remove(&dropped.span_context.span_id());
+                }
             }
         }
     }
@@ -853,9 +870,7 @@ fn register_http_span(span_id: SpanId) {
     let context = Context::current();
     if let Some(active) = context.get::<Arc<ActiveSpan>>() {
         if let Ok(mut spans) = active.http_spans.lock() {
-            if spans.len() < MAX_SPANS {
-                spans.insert(span_id);
-            }
+            spans.insert(span_id);
         }
     }
 }
@@ -1165,10 +1180,6 @@ const RESERVED_COMMAND_KEYS: &[&str] = &[
 ];
 
 pub fn record_attribute(attribute: KeyValue) {
-    let context = Context::current();
-    let Some(active) = context.get::<Arc<ActiveSpan>>().cloned() else {
-        return;
-    };
     let Some(key) = sanitize_key(attribute.key.as_str()) else {
         return;
     };
@@ -1179,12 +1190,7 @@ pub fn record_attribute(attribute: KeyValue) {
     let Some(value) = sanitize_value_kind(attribute.value) else {
         return;
     };
-    let safe = KeyValue::new(key, value);
-    if let Ok(mut attrs) = active.attributes.lock() {
-        if attrs.len() < MAX_ATTRS {
-            attrs.push(safe);
-        }
-    };
+    store_attribute(KeyValue::new(key, value));
 }
 
 /// Record a registered, attribute-free product event on the root command span.
@@ -1222,7 +1228,10 @@ pub fn record_account_ids(ids: &[i64]) {
         .into_iter()
         .map(Into::into)
         .collect();
-    record_identifier_attribute(CLI_ACCOUNT_ID, Value::Array(Array::String(values)));
+    store_attribute(KeyValue::new(
+        CLI_ACCOUNT_ID,
+        Value::Array(Array::String(values)),
+    ));
 }
 
 /// Record pseudonymous SHA-256 user IDs on the current command span.
@@ -1248,7 +1257,10 @@ pub fn record_user_ids(ids: &[String]) {
         .into_iter()
         .map(Into::into)
         .collect();
-    record_identifier_attribute(CLI_USER_ID, Value::Array(Array::String(values)));
+    store_attribute(KeyValue::new(
+        CLI_USER_ID,
+        Value::Array(Array::String(values)),
+    ));
 }
 
 /// Record known account/user associations without inferring pairs across profiles.
@@ -1275,7 +1287,10 @@ pub fn record_account_user_ids(pairs: &[(i64, String)]) {
         .into_iter()
         .map(Into::into)
         .collect();
-    record_identifier_attribute(CLI_ACCOUNT_USER_ID, Value::Array(Array::String(values)));
+    store_attribute(KeyValue::new(
+        CLI_ACCOUNT_USER_ID,
+        Value::Array(Array::String(values)),
+    ));
 }
 
 fn clear_identifier_attribute(key: &'static str) {
@@ -1292,7 +1307,8 @@ fn clear_identifier_attribute(key: &'static str) {
     };
 }
 
-fn record_identifier_attribute(key: &'static str, value: Value) {
+/// Set an attribute of the command span, replacing an earlier value.
+fn store_attribute(attribute: KeyValue) {
     let context = Context::current();
     let Some(active) = context.get::<Arc<ActiveSpan>>() else {
         return;
@@ -1300,11 +1316,11 @@ fn record_identifier_attribute(key: &'static str, value: Value) {
     if let Ok(mut attrs) = active.attributes.lock() {
         if let Some(existing) = attrs
             .iter_mut()
-            .find(|attribute| attribute.key.as_str() == key)
+            .find(|existing| existing.key == attribute.key)
         {
-            *existing = KeyValue::new(key, value);
+            *existing = attribute;
         } else if attrs.len() < MAX_ATTRS {
-            attrs.push(KeyValue::new(key, value));
+            attrs.push(attribute);
         }
     };
 }
@@ -1333,36 +1349,28 @@ async fn export_if_allowed(
             return Some(());
         }
         let tls_settings = config.tls_settings.clone();
-        let config_isolated = config.isolated_transport;
         #[cfg(feature = "command-failure-logs")]
         let failure_logs_enabled = config.command_failure_logs;
         let client = BoundaryHttpClient::new(
             endpoint.clone(),
             timeout,
             tls_settings,
-            config_isolated && matches!(endpoint.compression, TransportCompression::None),
             Arc::new(move || consent_allows(&config)),
             #[cfg(feature = "command-failure-logs")]
             failure_logs_enabled,
         )?;
-        let mut exporter_builder = opentelemetry_otlp::SpanExporter::builder()
+        let exporter_builder = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .with_endpoint(endpoint.url.as_str().to_owned())
             .with_protocol(Protocol::HttpBinary)
             .with_timeout(timeout)
+            // Otherwise the exporter reads the compression from OTEL variables. The client applies
+            // the compression of the endpoint.
+            .with_compression(opentelemetry_otlp::Compression::Gzip)
             .with_http_client(client);
-        // The upstream exporter otherwise reads compression directly from ambient OTEL variables.
-        if matches!(endpoint.compression, TransportCompression::Gzip) || config_isolated {
-            exporter_builder =
-                exporter_builder.with_compression(opentelemetry_otlp::Compression::Gzip);
-        }
         let mut exporter = exporter_builder.build().ok()?;
         exporter.set_resource(&resource);
-        let result = exporter.export(spans).await;
-        if std::env::var_os("CLI_OTEL_DEBUG_EXPORT").is_some() {
-            eprintln!("cli-otel export result: {result:?}");
-        }
-        result.ok()?;
+        exporter.export(spans).await.ok()?;
         Some(())
     })
     .await;
@@ -1441,6 +1449,7 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                 }
             })
             .collect();
+        keep_last_values(&mut span.attributes);
         retain_consistent_identity_pairs(&mut span.attributes);
         for event in &mut span.events.events {
             event.attributes = std::mem::take(&mut event.attributes)
@@ -1455,6 +1464,14 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                 .collect();
         }
     }
+}
+
+/// The SDK keeps every value that is set for a key, but keys have to be unique in OTLP.
+fn keep_last_values(attributes: &mut Vec<KeyValue>) {
+    let mut seen = HashSet::new();
+    attributes.reverse();
+    attributes.retain(|attribute| seen.insert(attribute.key.clone()));
+    attributes.reverse();
 }
 
 // Reconcile only after filtering, so call order and caller allowlists cannot
@@ -1505,12 +1522,8 @@ struct CaptureClient(Arc<Mutex<Option<Vec<u8>>>>);
 #[async_trait]
 impl HttpClient for CaptureClient {
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
-        use std::io::Read;
         // Force gzip on the SDK exporter so ambient OTEL compression settings cannot affect encoding.
-        let mut decoder =
-            flate2::read::GzDecoder::new(request.body().as_ref()).take((MAX_BODY_BYTES + 1) as u64);
-        let mut payload = Vec::new();
-        decoder.read_to_end(&mut payload)?;
+        let payload = gunzip(request.body())?;
         if payload.is_empty() || payload.len() > MAX_BODY_BYTES {
             return Err("telemetry body too large or empty".into());
         }
@@ -1559,10 +1572,13 @@ pub async fn export_background(config: Config, payload: &[u8]) {
     let Some(endpoint) = resolve_endpoint(&config) else {
         return;
     };
-    // Payload is uncompressed; cx's scoped transport uses uncompressed requests.
-    if endpoint.compression != TransportCompression::None {
-        return;
-    }
+    let body = match endpoint.compression {
+        TransportCompression::None => payload.to_vec(),
+        TransportCompression::Gzip => match gzip(payload) {
+            Ok(body) => body,
+            Err(_) => return,
+        },
+    };
     let timeout = config.timeout;
     let tls_settings = config.tls_settings.clone();
     #[cfg(feature = "command-failure-logs")]
@@ -1571,17 +1587,54 @@ pub async fn export_background(config: Config, payload: &[u8]) {
         endpoint,
         timeout,
         tls_settings,
-        false,
         Arc::new(move || consent_allows(&config)),
         #[cfg(feature = "command-failure-logs")]
         failure_logs_enabled,
     ) else {
         return;
     };
-    let Ok(request) = Request::builder().body(Bytes::copy_from_slice(payload)) else {
-        return;
-    };
-    let _ = tokio::time::timeout(timeout, client.send_bytes(request)).await;
+    let _ = tokio::time::timeout(timeout, client.send(&body)).await;
+}
+
+fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data)?;
+    encoder.finish()
+}
+
+/// Stops one byte after the size limit, so callers have to check the length.
+fn gunzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(data)
+        .take((MAX_BODY_BYTES + 1) as u64)
+        .read_to_end(&mut decoded)?;
+    Ok(decoded)
+}
+
+/// Looks up names on a thread that nothing waits for. The default resolver uses a blocking task,
+/// which holds up the end of the Tokio runtime for as long as the lookup takes.
+struct DetachedResolver;
+
+impl Resolve for DetachedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        look_up_on_thread(move || (name.as_str(), 0).to_socket_addrs())
+    }
+}
+
+fn look_up_on_thread<I>(look_up: impl FnOnce() -> std::io::Result<I> + Send + 'static) -> Resolving
+where
+    I: Iterator<Item = SocketAddr> + Send + 'static,
+{
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new()
+        .name("cli-otel-dns".to_owned())
+        .spawn(move || {
+            let _ = sender.send(look_up());
+        });
+    Box::pin(async move {
+        thread?;
+        Ok(Box::new(receiver.await??) as Addrs)
+    })
 }
 
 fn resolve_endpoint(config: &Config) -> Option<Endpoint> {
@@ -1605,7 +1658,6 @@ struct BoundaryHttpClient {
     endpoint: Url,
     headers: HeaderMap,
     compression: TransportCompression,
-    uncompress_exporter_body: bool,
     inner: reqwest::Client,
     allowed: Arc<dyn Fn() -> bool + Send + Sync>,
     #[cfg(feature = "command-failure-logs")]
@@ -1625,7 +1677,6 @@ impl BoundaryHttpClient {
         endpoint: Endpoint,
         timeout: Duration,
         tls_settings: TlsSettings,
-        uncompress_exporter_body: bool,
         allowed: Arc<dyn Fn() -> bool + Send + Sync>,
         #[cfg(feature = "command-failure-logs")] failure_logs_enabled: bool,
     ) -> Option<Self> {
@@ -1637,7 +1688,11 @@ impl BoundaryHttpClient {
         // Never follow redirects: each destination must pass the endpoint security policy.
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
+            .dns_resolver(DetachedResolver)
             .redirect(reqwest::redirect::Policy::none());
+        if is_loopback_url(&endpoint.url) {
+            builder = builder.no_proxy();
+        }
         if let Some(certificate) = tls_settings.root_certificate {
             builder =
                 builder.add_root_certificate(reqwest::Certificate::from_pem(&certificate).ok()?);
@@ -1650,7 +1705,6 @@ impl BoundaryHttpClient {
             endpoint: endpoint.url,
             headers: endpoint.headers,
             compression: endpoint.compression,
-            uncompress_exporter_body,
             inner,
             allowed,
             #[cfg(feature = "command-failure-logs")]
@@ -1664,21 +1718,20 @@ impl BoundaryHttpClient {
 #[async_trait]
 impl HttpClient for BoundaryHttpClient {
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        // The exporter always compresses.
+        match self.compression {
+            TransportCompression::Gzip => self.send(request.body()).await,
+            TransportCompression::None => self.send(&gunzip(request.body())?).await,
+        }
+    }
+}
+
+impl BoundaryHttpClient {
+    /// Send a payload that has the compression of the endpoint.
+    async fn send(&self, body: &[u8]) -> Result<Response<Bytes>, HttpError> {
         if !(self.allowed)() {
             return Err("telemetry disabled by consent callback".into());
         }
-        let decoded;
-        let body = if self.uncompress_exporter_body {
-            use std::io::Read;
-            let mut reader = flate2::read::GzDecoder::new(request.body().as_ref())
-                .take((MAX_BODY_BYTES + 1) as u64);
-            let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes)?;
-            decoded = Bytes::from(bytes);
-            &decoded
-        } else {
-            request.body()
-        };
         if body.len() > MAX_BODY_BYTES {
             return Err("telemetry body too large".into());
         }
@@ -1686,17 +1739,15 @@ impl HttpClient for BoundaryHttpClient {
         #[cfg(feature = "command-failure-logs")]
         let logs_request = if self.failure_logs_enabled {
             command_failure_logs_endpoint(&self.endpoint).and_then(|logs_url| {
-                let payload = failure_logs::encode_failure_logs_for_transport(
-                    body.as_ref(),
-                    self.compression,
-                )?;
+                let payload =
+                    failure_logs::encode_failure_logs_for_transport(body, self.compression)?;
                 Some((logs_url, payload))
             })
         } else {
             None
         };
 
-        let traces = self.post_protobuf(self.endpoint.clone(), body.as_ref());
+        let traces = self.post_protobuf(self.endpoint.clone(), body);
         #[cfg(feature = "command-failure-logs")]
         if let Some((logs_url, logs_payload)) = logs_request {
             let logs = self.post_protobuf(logs_url, &logs_payload);
@@ -1723,23 +1774,13 @@ impl HttpClient for BoundaryHttpClient {
         let response = traces.await?;
         let status = response.status();
         let bytes = response.bytes().await?;
-        if std::env::var_os("CLI_OTEL_DEBUG_EXPORT").is_some() {
-            let body_preview = String::from_utf8_lossy(&bytes);
-            eprintln!(
-                "cli-otel http status: {status}; url={}; body={}",
-                self.endpoint,
-                body_preview.chars().take(500).collect::<String>()
-            );
-        }
         if !status.is_success() {
             return Err(format!("telemetry export status {status}").into());
         }
         let builder = Response::builder().status(status);
         Ok(builder.body(bytes)?)
     }
-}
 
-impl BoundaryHttpClient {
     async fn post_protobuf(
         &self,
         endpoint: Url,
@@ -1756,22 +1797,21 @@ impl BoundaryHttpClient {
         for (name, value) in &self.headers {
             outbound.insert(name, value.clone());
         }
-        match self
+        let result = self
             .inner
-            .post(endpoint.clone())
+            .post(endpoint)
             .headers(outbound)
             .body(payload.to_vec())
             .send()
-            .await
-        {
-            Ok(response) => Ok(response),
-            Err(error) => {
-                if std::env::var_os("CLI_OTEL_DEBUG_EXPORT").is_some() {
-                    eprintln!("cli-otel http send error: {error}; url={endpoint}");
-                }
-                Err(error.into())
-            }
+            .await;
+        if env::var_os("CLI_OTEL_DEBUG_EXPORT").is_some() {
+            let mut stderr = std::io::stderr().lock();
+            let _ = match &result {
+                Ok(response) => writeln!(stderr, "cli-otel http status: {}", response.status()),
+                Err(_) => writeln!(stderr, "cli-otel http request failed"),
+            };
         }
+        Ok(result?)
     }
 }
 
@@ -1799,9 +1839,11 @@ fn consent_allows(config: &Config) -> bool {
         return false;
     }
     if let Some(callback) = &config.consent_callback {
-        return callback(ConsentContext {
+        let context = ConsentContext {
             source: config.env_consent,
-        });
+        };
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(context)))
+            .unwrap_or(false);
     }
     true
 }
@@ -2083,8 +2125,8 @@ fn parse_header_env(raw: Option<&str>) -> Option<HeaderMap> {
     for pair in raw.split(',') {
         let (name, value) = pair.split_once('=')?;
         let name = HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
-        let value = HeaderValue::from_str(value.trim()).ok()?;
-        headers.insert(name, value);
+        let value = percent_decode_str(value.trim()).decode_utf8().ok()?;
+        headers.insert(name, HeaderValue::from_str(&value).ok()?);
     }
     Some(headers)
 }
@@ -2099,16 +2141,20 @@ fn resolve_tls_settings_from_values(
     let client_key = get("OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY")
         .or_else(|| get("OTEL_EXPORTER_OTLP_CLIENT_KEY"));
 
-    let root_certificate = ca_path
-        .map(|path| std::fs::read(PathBuf::from(path)))
-        .transpose()
-        .map_err(|_| ())?;
+    let read = |path: OsString| {
+        let path = PathBuf::from(path);
+        if !path.is_file() {
+            return Err(());
+        }
+        std::fs::read(path).map_err(|_| ())
+    };
+    let root_certificate = ca_path.map(read).transpose()?;
     let client_identity = match (client_certificate, client_key) {
         (None, None) => None,
         (Some(certificate), Some(key)) => {
-            let mut identity = std::fs::read(PathBuf::from(certificate)).map_err(|_| ())?;
+            let mut identity = read(certificate)?;
             identity.push(b'\n');
-            identity.extend(std::fs::read(PathBuf::from(key)).map_err(|_| ())?);
+            identity.extend(read(key)?);
             Some(identity)
         }
         _ => return Err(()),
@@ -2167,8 +2213,10 @@ fn is_loopback_url(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
+    // IPv6 addresses have brackets in a URL.
+    let address = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
-        || host
+        || address
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback())
 }
@@ -2439,6 +2487,36 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_debug_only_shows_transport_settings() {
+        let mut endpoint =
+            Endpoint::new(Url::parse("https://collector.example/path-marker").unwrap());
+        endpoint
+            .headers
+            .insert("x-test", HeaderValue::from_static("value-marker"));
+        let rendered = format!("{endpoint:?}");
+        assert!(rendered.contains("https"));
+        assert!(!rendered.contains("marker"));
+    }
+
+    #[test]
+    fn consent_requires_a_successful_callback() {
+        let config = Config::from_values("tool", None, false, |_| None)
+            .with_endpoint(Endpoint::new(
+                Url::parse("https://collector.example").unwrap(),
+            ))
+            .with_telemetry_enabled(true)
+            .with_consent_callback(Arc::new(|_| panic!("policy unavailable")));
+        assert!(!config.is_enabled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tls_settings_require_regular_files() {
+        let env = values(&[("OTEL_EXPORTER_OTLP_CERTIFICATE", "/dev/null")]);
+        assert!(resolve_tls_settings_from_values(|key| env.get(key).cloned()).is_err());
+    }
+
+    #[test]
     fn env_prefix_normalizes() {
         assert_eq!(normalize_cli_env_prefix("my-cli"), "MY_CLI");
         assert_eq!(normalize_cli_env_prefix("CxCli"), "CXCLI");
@@ -2499,6 +2577,99 @@ mod tests {
             resolve_timeout_from_values("my_cli", |key| env.get(key).cloned()),
             Some(Duration::from_millis(250))
         );
+    }
+
+    #[test]
+    fn header_values_are_percent_decoded() {
+        let headers = parse_header_env(Some("x-a=a%20b,x-b=5%,x-c = c=d ")).unwrap();
+        assert_eq!(headers["x-a"], "a b");
+        assert_eq!(headers["x-b"], "5%");
+        assert_eq!(headers["x-c"], "c=d");
+        for unsafe_value in ["x-a=1%0d%0ax-b: 2", "x-a=%C3%A9", "x-a=%FF"] {
+            assert!(
+                parse_header_env(Some(unsafe_value)).is_none(),
+                "{unsafe_value}"
+            );
+        }
+    }
+
+    #[test]
+    fn cleartext_is_only_for_loopback_hosts() {
+        let secure = |url: &str| secure_endpoint(Endpoint::new(Url::parse(url).unwrap())).is_some();
+        for url in [
+            "http://localhost:4318/",
+            "http://127.0.0.1/",
+            "http://[::1]:4318/",
+        ] {
+            assert!(secure(url), "{url}");
+        }
+        for url in [
+            "http://example.com/",
+            "http://[::2]/",
+            "http://10.0.0.1/",
+            "http://localhost.example.com/",
+        ] {
+            assert!(!secure(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn name_lookups_do_not_hold_up_the_end_of_the_runtime() {
+        let start = std::time::Instant::now();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let addresses = runtime
+            .block_on(look_up_on_thread(|| "127.0.0.1:1".to_socket_addrs()))
+            .unwrap();
+        assert_eq!(addresses.count(), 1);
+        let result = runtime.block_on(async {
+            let lookup = look_up_on_thread(|| {
+                std::thread::sleep(Duration::from_secs(10));
+                "127.0.0.1:1".to_socket_addrs()
+            });
+            tokio::time::timeout(Duration::from_millis(50), lookup).await
+        });
+        assert!(result.is_err());
+        drop(runtime);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(all(feature = "background-export", feature = "reqwest-middleware"))]
+    #[tokio::test]
+    async fn http_spans_keep_their_fields_after_the_first_256() {
+        use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+        use prost::Message;
+
+        let endpoint = Endpoint::new(Url::parse("http://127.0.0.1:1/v1/traces").unwrap());
+        let session = CommandSession::start(
+            Config::from_values("mycli", None, false, |_| None)
+                .with_endpoint(endpoint)
+                .with_telemetry_enabled(true),
+        );
+        let request = || vec![KeyValue::new("http.request.method", "GET")];
+        session
+            .in_context(async {
+                for _ in 0..300 {
+                    let mut span = start_child_span("GET", SpanKind::Client, request).unwrap();
+                    register_http_span(span.span_context().span_id());
+                    span.end();
+                }
+            })
+            .await;
+        let http_spans = session.session.as_ref().unwrap().http_spans.clone();
+        assert_eq!(http_spans.lock().unwrap().len(), MAX_SPANS);
+        let payload = session
+            .prepare_background(Outcome::completed(0))
+            .await
+            .unwrap();
+        let traces = ExportTraceServiceRequest::decode(payload.as_slice()).unwrap();
+        let spans = &traces.resource_spans[0].scope_spans[0].spans;
+        assert_eq!(spans.len(), MAX_SPANS);
+        for span in spans.iter().filter(|span| span.name == "GET") {
+            assert_eq!(span.attributes.len(), 1);
+        }
     }
 
     #[test]
