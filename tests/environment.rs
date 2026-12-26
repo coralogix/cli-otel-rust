@@ -106,16 +106,17 @@ async fn export_child() {
     }
 }
 
-fn export(mode: &str, environment: &[(&str, &str)]) {
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["export_child", "--exact"])
+fn export(mode: &str, environment: &[(&str, &str)]) -> String {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["export_child", "--exact", "--nocapture"])
         .env_clear()
         .envs(std::env::var_os("SYSTEMROOT").map(|root| ("SYSTEMROOT", root)))
         .env("CLI_OTEL_TEST_MODE", mode)
         .envs(environment.iter().copied())
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    assert!(output.status.success());
+    String::from_utf8(output.stderr).unwrap()
 }
 
 fn received(requests: &mpsc::Receiver<Request>) -> Request {
@@ -199,4 +200,36 @@ fn each_key_is_sent_once_with_its_last_value() {
     let span = received(&requests).command_span();
     let last = Value::StringValue("last".to_owned());
     assert_eq!(values(&span, "cli.agent.name"), [&last]);
+}
+
+#[test]
+fn debug_output_reports_status_only() {
+    let (collector, requests) = start_collector();
+    let debug = export(
+        "finish",
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", &collector),
+            ("CLI_OTEL_DEBUG_EXPORT", "1"),
+        ],
+    );
+    assert_eq!(received(&requests).target, "/v1/traces");
+    assert!(debug.contains("200"));
+    assert!(!debug.contains(&collector));
+}
+
+#[test]
+fn https_loopback_connects_directly() {
+    let collector = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}", collector.local_addr().unwrap());
+    let (proxy, proxied) = start_collector();
+    export(
+        "finish",
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", &url),
+            ("HTTPS_PROXY", &proxy),
+        ],
+    );
+    assert!(proxied.try_recv().is_err());
+    collector.set_nonblocking(true).unwrap();
+    assert!(collector.accept().is_ok());
 }

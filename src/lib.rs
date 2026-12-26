@@ -120,11 +120,20 @@ pub enum TransportCompression {
     Gzip,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Endpoint {
     pub url: Url,
     pub headers: HeaderMap,
     pub compression: TransportCompression,
+}
+
+impl Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("scheme", &self.url.scheme())
+            .field("compression", &self.compression)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Endpoint {
@@ -1361,11 +1370,7 @@ async fn export_if_allowed(
             .with_http_client(client);
         let mut exporter = exporter_builder.build().ok()?;
         exporter.set_resource(&resource);
-        let result = exporter.export(spans).await;
-        if std::env::var_os("CLI_OTEL_DEBUG_EXPORT").is_some() {
-            eprintln!("cli-otel export result: {result:?}");
-        }
-        result.ok()?;
+        exporter.export(spans).await.ok()?;
         Some(())
     })
     .await;
@@ -1685,8 +1690,7 @@ impl BoundaryHttpClient {
             .timeout(timeout)
             .dns_resolver(DetachedResolver)
             .redirect(reqwest::redirect::Policy::none());
-        // Cleartext is only allowed to this machine, so a proxy must not get it.
-        if endpoint.url.scheme() == "http" {
+        if is_loopback_url(&endpoint.url) {
             builder = builder.no_proxy();
         }
         if let Some(certificate) = tls_settings.root_certificate {
@@ -1770,14 +1774,6 @@ impl BoundaryHttpClient {
         let response = traces.await?;
         let status = response.status();
         let bytes = response.bytes().await?;
-        if std::env::var_os("CLI_OTEL_DEBUG_EXPORT").is_some() {
-            let body_preview = String::from_utf8_lossy(&bytes);
-            eprintln!(
-                "cli-otel http status: {status}; url={}; body={}",
-                self.endpoint,
-                body_preview.chars().take(500).collect::<String>()
-            );
-        }
         if !status.is_success() {
             return Err(format!("telemetry export status {status}").into());
         }
@@ -1801,22 +1797,21 @@ impl BoundaryHttpClient {
         for (name, value) in &self.headers {
             outbound.insert(name, value.clone());
         }
-        match self
+        let result = self
             .inner
-            .post(endpoint.clone())
+            .post(endpoint)
             .headers(outbound)
             .body(payload.to_vec())
             .send()
-            .await
-        {
-            Ok(response) => Ok(response),
-            Err(error) => {
-                if std::env::var_os("CLI_OTEL_DEBUG_EXPORT").is_some() {
-                    eprintln!("cli-otel http send error: {error}; url={endpoint}");
-                }
-                Err(error.into())
-            }
+            .await;
+        if env::var_os("CLI_OTEL_DEBUG_EXPORT").is_some() {
+            let mut stderr = std::io::stderr().lock();
+            let _ = match &result {
+                Ok(response) => writeln!(stderr, "cli-otel http status: {}", response.status()),
+                Err(_) => writeln!(stderr, "cli-otel http request failed"),
+            };
         }
+        Ok(result?)
     }
 }
 
@@ -1844,9 +1839,11 @@ fn consent_allows(config: &Config) -> bool {
         return false;
     }
     if let Some(callback) = &config.consent_callback {
-        return callback(ConsentContext {
+        let context = ConsentContext {
             source: config.env_consent,
-        });
+        };
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(context)))
+            .unwrap_or(false);
     }
     true
 }
@@ -2144,16 +2141,20 @@ fn resolve_tls_settings_from_values(
     let client_key = get("OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY")
         .or_else(|| get("OTEL_EXPORTER_OTLP_CLIENT_KEY"));
 
-    let root_certificate = ca_path
-        .map(|path| std::fs::read(PathBuf::from(path)))
-        .transpose()
-        .map_err(|_| ())?;
+    let read = |path: OsString| {
+        let path = PathBuf::from(path);
+        if !path.is_file() {
+            return Err(());
+        }
+        std::fs::read(path).map_err(|_| ())
+    };
+    let root_certificate = ca_path.map(read).transpose()?;
     let client_identity = match (client_certificate, client_key) {
         (None, None) => None,
         (Some(certificate), Some(key)) => {
-            let mut identity = std::fs::read(PathBuf::from(certificate)).map_err(|_| ())?;
+            let mut identity = read(certificate)?;
             identity.push(b'\n');
-            identity.extend(std::fs::read(PathBuf::from(key)).map_err(|_| ())?);
+            identity.extend(read(key)?);
             Some(identity)
         }
         _ => return Err(()),
@@ -2483,6 +2484,36 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), OsString::from(value)))
             .collect()
+    }
+
+    #[test]
+    fn endpoint_debug_only_shows_transport_settings() {
+        let mut endpoint =
+            Endpoint::new(Url::parse("https://collector.example/path-marker").unwrap());
+        endpoint
+            .headers
+            .insert("x-test", HeaderValue::from_static("value-marker"));
+        let rendered = format!("{endpoint:?}");
+        assert!(rendered.contains("https"));
+        assert!(!rendered.contains("marker"));
+    }
+
+    #[test]
+    fn consent_requires_a_successful_callback() {
+        let config = Config::from_values("tool", None, false, |_| None)
+            .with_endpoint(Endpoint::new(
+                Url::parse("https://collector.example").unwrap(),
+            ))
+            .with_telemetry_enabled(true)
+            .with_consent_callback(Arc::new(|_| panic!("policy unavailable")));
+        assert!(!config.is_enabled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tls_settings_require_regular_files() {
+        let env = values(&[("OTEL_EXPORTER_OTLP_CERTIFICATE", "/dev/null")]);
+        assert!(resolve_tls_settings_from_values(|key| env.get(key).cloned()).is_err());
     }
 
     #[test]

@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Never send telemetry for a loopback endpoint through `HTTP_PROXY` or `ALL_PROXY`.
+- Connect directly to loopback collectors over HTTP and HTTPS.
+- Report transport status in debug output and keep diagnostics best effort.
+- Require regular files for TLS settings and a successful result from consent callbacks.
 - A slow name lookup no longer holds up the end of the process after the timeout.
 - Ignore `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT` and similar variables, which removed required fields.
 - Accept `http://[::1]` as a loopback endpoint.
