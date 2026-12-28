@@ -30,12 +30,13 @@ opentelemetry-otlp = { version = "0.32", default-features = false, features = ["
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "trace", "logs"], optional = true }
 opentelemetry-semantic-conventions = { version = "0.32", default-features = false, features = ["semconv_experimental"] }
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
+percent-encoding = "2"
 prost = { version = "0.14", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 reqwest-middleware = { version = "0.5", default-features = false, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 sha2 = "0.11"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["sync", "time"] }
 
 [dev-dependencies]
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }

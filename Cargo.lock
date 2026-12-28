@@ -126,6 +126,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",
+ "percent-encoding",
  "prost",
  "reqwest",
  "reqwest-middleware",
