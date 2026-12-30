@@ -18,24 +18,22 @@ cargo deny check licenses
   New attributes must be bounded and pass the allowlist.
 - Keep the public API and the telemetry schema (`SCHEMA.md`) stable within a minor version;
   document changes in `CHANGELOG.md`.
+- Every cli-otel SDK must send the same telemetry. CI runs the shared
+  [conformance](conformance/README.md) scenarios. When a payload changes on purpose, record the
+  affected scenarios again and copy the shared files to the other SDKs.
+- Add a conformance scenario only for what every SDK must send the same way: a field in
+  `SCHEMA.md`, a privacy or opt-out rule, or a case where SDKs behaved differently. Test everything
+  else, such as parsing edge cases, transport details and framework behavior, in this SDK's tests.
 - External contributors must sign the Contributor License Agreement when prompted on the PR.
 
 Report security issues privately as described in [SECURITY.md](SECURITY.md), not in public issues.
 
 ## Releasing
 
-First release (0.2.0), once only:
-
-1. After approval, tag the reviewed commit locally: `git tag v0.2.0`.
-2. Check out the tag and publish manually with a short-lived crates.io token:
-   `git switch --detach v0.2.0 && cargo publish --locked`.
-3. On crates.io, configure Trusted Publishing for `coralogix/cli-otel`, workflow
-   `publish.yml`, environment `crates-io`. Create the protected `crates-io` environment
-   in the GitHub repository settings.
-4. Push the tag: `git push origin v0.2.0`. The publish job skips this tag.
-5. Revoke the token used in step 2.
-
-Later releases: bump `version` in `Cargo.toml`, run `cargo update -p cli-otel` and commit
-the regenerated `Cargo.lock`, update `CHANGELOG.md`, merge, then push a matching `vX.Y.Z`
-tag. The publish workflow checks the tag against `Cargo.toml` and
-publishes through Trusted Publishing.
+Bump `version` in `Cargo.toml`, run `cargo update -p cli-otel`, update `CHANGELOG.md` and merge.
+Wait for CI to pass on the merged commit. On that commit, run `cargo semver-checks` before you push
+the tag. It compares the public API with the latest release on crates.io and fails if the version is
+too small for the changes. Then push the matching `vX.Y.Z` tag on that commit. crates.io never lets
+a version be published twice, so never move or recreate a pushed tag and release a fix as a new
+version. The workflow checks the tag against `Cargo.toml`, runs the tests, publishes through Trusted
+Publishing and creates the GitHub release.

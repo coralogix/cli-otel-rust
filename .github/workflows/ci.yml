@@ -40,3 +40,19 @@ jobs:
         with:
           command: check licenses sources
       - run: cargo publish --locked --dry-run
+      - name: API changes (advisory)
+        continue-on-error: true
+        uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
+
+  conformance:
+    name: Conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: stable
+      - run: cd conformance && sha256sum --check --quiet shared.sha256
+      - run: python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install -q -r conformance/requirements.txt
+      - run: cargo build --locked --release --manifest-path conformance/Cargo.toml
+      - run: '"$RUNNER_TEMP/venv/bin/python" conformance/run.py --usage-exit-code 2 conformance/target/release/conformance'
