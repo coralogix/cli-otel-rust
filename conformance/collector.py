@@ -7,7 +7,6 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
@@ -65,7 +64,7 @@ class Collector:
                 body = self.rfile.read(int(self.headers["content-length"]))
                 try:
                     collector.requests.append(Request(self.path, self.headers, body))
-                except DecodeError:
+                except Exception:  # Bad gzip or protobuf: an export was attempted.
                     collector.malformed += 1
                 time.sleep(delay)
                 try:
