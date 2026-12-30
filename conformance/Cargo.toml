@@ -1,0 +1,14 @@
+[package]
+name = "conformance"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+clap = "4.5"
+cli-otel = { path = "..", features = ["background-export", "command-failure-logs", "coralogix", "reqwest-middleware"] }
+opentelemetry = "0.32"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest-middleware = { version = "0.5", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
 - Connect directly to loopback collectors over HTTP and HTTPS.
 - Report transport status in debug output and keep diagnostics best effort.
